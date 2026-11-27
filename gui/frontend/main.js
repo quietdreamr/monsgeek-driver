@@ -28,12 +28,19 @@ async function init() {
 function sync() {
 	$("brightnessVal").textContent = $("brightness").value;
 	$("speedVal").textContent = $("speed").value;
-	$("color").disabled = $("dazzle").checked;
 }
 
 for (const id of ["brightness", "speed", "dazzle"]) {
 	$(id).addEventListener("input", sync);
 }
+
+// Dazzle cycles the colors and ignores the static RGB. Picking a color
+// means the user wants dazzle off.
+$("color").addEventListener("input", () => {
+	if ($("dazzle").checked) {
+		$("dazzle").checked = false;
+	}
+});
 
 $("apply").addEventListener("click", async () => {
 	$("status").textContent = "applying…";

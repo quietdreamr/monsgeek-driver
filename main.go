@@ -7,6 +7,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+
+	"monsgeek-rgb/internal/rk"
 )
 
 func main() {
@@ -23,35 +25,35 @@ func main() {
      -dazzle               rainbow color cycle (ignores color)`)
 		os.Exit(2)
 	}
-	kb, err := openKeyboard()
+	kb, err := rk.Open()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	defer kb.f.Close()
+	defer kb.Close()
 
 	switch os.Args[1] {
 	case "probe":
-		id, ver, err := kb.probe()
+		id, ver, err := kb.Probe()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 		fmt.Printf("device id: %d (0x%04X), firmware version %d\n", id, id, ver)
 	case "modes":
-		for i, m := range ledModes {
+		for i, m := range rk.LedModes {
 			fmt.Printf("%2d  %s\n", i, m)
 		}
 	case "get":
-		p, err := kb.getLED()
+		p, err := kb.GetLED()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 		fmt.Printf("mode: %s\nbrightness: %d\nspeed: %d\ncolor: %02X%02X%02X\ndazzle: %v\n",
-			ledModes[p.mode], p.brightness, p.speed, p.r, p.g, p.b, p.dazzle)
+			rk.LedModes[p.Mode], p.Brightness, p.Speed, p.R, p.G, p.B, p.Dazzle)
 	case "set":
-		p, err := kb.getLED()
+		p, err := kb.GetLED()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -61,35 +63,35 @@ func main() {
 		brightness := fs.Int("brightness", -1, "")
 		speed := fs.Int("speed", -1, "")
 		color := fs.String("color", "", "")
-		dazzle := fs.Bool("dazzle", p.dazzle, "")
+		dazzle := fs.Bool("dazzle", p.Dazzle, "")
 		fs.Parse(os.Args[2:])
 		if *mode != "" {
-			p.mode, err = parseMode(*mode)
+			p.Mode, err = rk.ParseMode(*mode)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
 		}
 		if *brightness >= 0 {
-			p.brightness = byte(min(*brightness, brightnessMax))
+			p.Brightness = byte(min(*brightness, rk.BrightnessMax))
 		}
 		if *speed >= 0 {
-			p.speed = byte(min(*speed, speedMax))
+			p.Speed = byte(min(*speed, rk.SpeedMax))
 		}
 		if *color != "" {
-			p.r, p.g, p.b, err = parseColor(*color)
+			p.R, p.G, p.B, err = rk.ParseColor(*color)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
 		}
-		p.dazzle = *dazzle
-		if err := kb.setLED(p); err != nil {
+		p.Dazzle = *dazzle
+		if err := kb.SetLED(p); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 		fmt.Printf("ok: %s, brightness %d, speed %d, %02X%02X%02X, dazzle %v\n",
-			ledModes[p.mode], p.brightness, p.speed, p.r, p.g, p.b, p.dazzle)
+			rk.LedModes[p.Mode], p.Brightness, p.Speed, p.R, p.G, p.B, p.Dazzle)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n", os.Args[1])
 		os.Exit(2)

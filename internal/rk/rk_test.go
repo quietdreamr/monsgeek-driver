@@ -1,4 +1,4 @@
-package main
+package rk
 
 import "testing"
 
@@ -40,5 +40,24 @@ func TestIsVendorConfig(t *testing.T) {
 		if isVendorConfig(d) {
 			t.Fatalf("non-vendor descriptor % X matched", d)
 		}
+	}
+}
+
+func TestParseModeColor(t *testing.T) {
+	if m, _ := ParseMode("breathing"); m != 2 {
+		t.Fatalf(`ParseMode("breathing") = %d, want 2`, m)
+	}
+	if m, _ := ParseMode("3"); m != 3 {
+		t.Fatalf(`ParseMode("3") = %d, want 3`, m)
+	}
+	if _, err := ParseMode("disco"); err == nil {
+		t.Fatal(`ParseMode("disco") should fail`)
+	}
+	r, g, b, err := ParseColor("#ff0044")
+	if err != nil || r != 0xFF || g != 0x00 || b != 0x44 {
+		t.Fatalf("ParseColor: got %02X %02X %02X err %v", r, g, b, err)
+	}
+	if _, _, _, err := ParseColor("red"); err == nil {
+		t.Fatal(`ParseColor("red") should fail`)
 	}
 }

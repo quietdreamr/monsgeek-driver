@@ -30,7 +30,6 @@ const (
 	dazzleOff     = 8
 )
 
-// SpeedMax and BrightnessMax are the protocol's upper bounds (0..4).
 const (
 	SpeedMax      = speedMax
 	BrightnessMax = brightnessMax
@@ -46,7 +45,7 @@ var LedModes = []string{
 type LEDParams struct {
 	Mode       byte
 	Speed      byte // 0 = slow, 4 = fast
-	Brightness byte // 0..4
+	Brightness byte
 	Dazzle     bool
 	R, G, B    byte
 }
@@ -94,7 +93,6 @@ func isVendorConfig(desc []byte) bool {
 		(desc[1] == 0xFF || desc[1] == 0x00)
 }
 
-// Open finds the keyboard's vendor config interface among the hidraw devices.
 func Open() (*Keyboard, error) {
 	for i := 0; ; i++ {
 		path := fmt.Sprintf("/dev/hidraw%d", i)
@@ -118,7 +116,6 @@ func (k *Keyboard) Close() error {
 	return k.f.Close()
 }
 
-// buildFrame makes a 64-byte report: cmd, data, checksum.
 func buildFrame(cmd byte, data []byte, bit8 bool) []byte {
 	buf := make([]byte, reportSize)
 	buf[0] = cmd
@@ -157,7 +154,6 @@ func (k *Keyboard) query(cmd byte, data []byte, bit8 bool) ([]byte, error) {
 	return nil, fmt.Errorf("keyboard did not answer to command 0x%02X", cmd)
 }
 
-// Probe returns the device id and firmware version.
 func (k *Keyboard) Probe() (id uint32, version uint16, err error) {
 	resp, err := k.query(cmdGetUsbVer, nil, false)
 	if err != nil {

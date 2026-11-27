@@ -9,7 +9,6 @@ func TestBuildFrameChecksum(t *testing.T) {
 		t.Fatalf("Bit7 checksum: got %02X %02X, want 70 00", f[7], f[8])
 	}
 
-	// SET_LEDPARAM: constant mode, speed 2, brightness 4, dazzle off, color 0000FF, Bit8.
 	// Bytes 0..7 = 07 01 02 04 08 00 00 FF (sum 0x115), checksum = 255 - 0x15 = 0xEA at byte 8.
 	data := []byte{0x01, 0x02, 0x04, dazzleOff, 0x00, 0x00, 0xFF}
 	f = buildFrame(cmdSetLed, data, true)

@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MonsGeek RGB</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="err" class="err hidden"></div>
+<main>
+	<h1>MonsGeek RGB <span id="device"></span></h1>
+	<label>Mode
+		<select id="mode"></select>
+	</label>
+	<label>Color
+		<input type="color" id="color">
+	</label>
+	<label>Brightness
+		<input type="range" id="brightness" min="0" max="4" step="1">
+		<span id="brightnessVal"></span>
+	</label>
+	<label>Speed
+		<input type="range" id="speed" min="0" max="4" step="1">
+		<span id="speedVal"></span>
+	</label>
+	<label class="check">
+		<input type="checkbox" id="dazzle">
+		Dazzle (rainbow cycle)
+	</label>
+	<button id="apply">Apply</button>
+	<span id="status"></span>
+</main>
+<script src="main.js"></script>
+</body>
+</html>

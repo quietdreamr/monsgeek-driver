@@ -35,15 +35,40 @@ const (
 )
 
 const (
-	subPressTravel = 0x00
-	matrixKeys     = 128
-	magPageKeys    = 32
-	magSettle      = 250 * time.Millisecond
-	magWriteGap    = 30 * time.Millisecond
+	subPressTravel    = 0x00
+	subLiftTravel     = 0x01
+	subRTPress        = 0x02
+	subRTLift         = 0x03
+	subDKSTravel      = 0x04
+	subModTapTime     = 0x05
+	subBottomDeadzone = 0x06
+	subKeyMode        = 0x07
+	subDKSModesSet    = 0x08
+	subSnapTap        = 0x09
+	subDKSModesGet    = 0x0A
+	subTopDeadzone    = 0xFB
+
+	matrixKeys  = 128
+	magPageKeys = 32
+	magSettle   = 250 * time.Millisecond
+	magWriteGap = 30 * time.Millisecond
+
+	rtFlag         = 0x80
+	modeNormal     = 0x00
+	modeDKS        = 0x02
+	modeModTap     = 0x03
+	modeToggleHold = 0x04
+	modeToggleDots = 0x05
+	modeSnapTap    = 0x07
 )
 const (
-	SpeedMax      = speedMax
-	BrightnessMax = brightnessMax
+	SpeedMax       = speedMax
+	BrightnessMax  = brightnessMax
+	MatrixKeys     = matrixKeys
+	RTFlag         = rtFlag
+	ModeDKS        = modeDKS
+	ModTapStepMs   = 10
+	SnapTapUnbound = 0xFF
 )
 
 var LedModes = []string{
@@ -51,6 +76,44 @@ var LedModes = []string{
 	"reactive", "converge", "sine", "kaleidoscope", "linewave", "userpicture", "laser",
 	"circlewave", "rainbow", "raindown", "meteor", "reactiveoff", "musicpatterns",
 	"screensync", "musicbars", "train", "fireworks", "perkey",
+}
+
+// KeyModes holds the base trigger modes: the low bits of the mode byte.
+// RTFlag is orthogonal and combines with any of them.
+var KeyModes = []struct {
+	Name string
+	Code byte
+}{
+	{"normal", modeNormal},
+	{"dks", modeDKS},
+	{"modtap", modeModTap},
+	{"togglehold", modeToggleHold},
+	{"toggledots", modeToggleDots},
+	{"snaptap", modeSnapTap},
+}
+
+func ParseKeyMode(s string) (byte, error) {
+	for _, m := range KeyModes {
+		if m.Name == strings.ToLower(strings.TrimSpace(s)) {
+			return m.Code, nil
+		}
+	}
+	names := make([]string, len(KeyModes))
+	for i, m := range KeyModes {
+		names[i] = m.Name
+	}
+	return 0, fmt.Errorf("unknown trigger mode %q (want: %s)", s, strings.Join(names, ", "))
+}
+
+func BaseMode(code byte) byte { return code &^ rtFlag }
+
+func KeyModeName(code byte) string {
+	for _, m := range KeyModes {
+		if m.Code == BaseMode(code) {
+			return m.Name
+		}
+	}
+	return fmt.Sprintf("mode%d", BaseMode(code))
 }
 
 type LEDParams struct {
@@ -296,13 +359,10 @@ func (k *Keyboard) firmwareToUI(raw uint16) uint16 {
 	return raw
 }
 
-// GetActuation reads the press travel (actuation point) of every matrix
-// position, in raw units (mm * PrecisionFactor). Positions without a switch
-// read 0.
-func (k *Keyboard) GetActuation() ([]uint16, error) {
+func (k *Keyboard) getMagU16(sub byte) ([]uint16, error) {
 	vals := make([]uint16, 0, matrixKeys)
 	for page := range matrixKeys / magPageKeys {
-		resp, err := k.queryPage(cmdGetMag, []byte{subPressTravel, 1, byte(page)})
+		resp, err := k.queryPage(cmdGetMag, []byte{sub, 1, byte(page)})
 		if err != nil {
 			return nil, err
 		}
@@ -313,44 +373,118 @@ func (k *Keyboard) GetActuation() ([]uint16, error) {
 	return vals, nil
 }
 
-// SetActuation sets one key's actuation point in raw units (mm * PrecisionFactor).
-func (k *Keyboard) SetActuation(key int, raw uint16) error {
+func (k *Keyboard) getMagU8(sub byte) ([]byte, error) {
+	return k.getMagBlob(sub, matrixKeys/reportSize)
+}
+
+func (k *Keyboard) getMagBlob(sub byte, pages int) ([]byte, error) {
+	out := make([]byte, 0, pages*reportSize)
+	for page := range pages {
+		resp, err := k.queryPage(cmdGetMag, []byte{sub, 1, byte(page)})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, resp...)
+	}
+	return out, nil
+}
+
+func checkKey(key int) error {
 	if key < 0 || key >= matrixKeys {
 		return fmt.Errorf("key %d out of range 0..%d", key, matrixKeys-1)
 	}
-	fw := k.uiToFirmware(raw)
-	// checksum slot at data[6] sits between header and payload
-	data := []byte{subPressTravel, 0, byte(key), 1, 0, 0, 0, byte(fw), byte(fw >> 8)}
+	return nil
+}
+
+// setMagKey writes one key's payload in the per-key "simple" form; the
+// checksum slot at data[6] sits between header and payload. Commit=1 flashes
+// the pending writes: callers writing several values put the commit on the
+// last one, because every commit costs a magSettle wait.
+func (k *Keyboard) setMagKey(sub byte, key int, commit bool, payload []byte) error {
+	if err := checkKey(key); err != nil {
+		return err
+	}
+	c := byte(0)
+	if commit {
+		c = 1
+	}
+	data := append([]byte{sub, 0, byte(key), c, 0, 0, 0}, payload...)
 	if err := k.send(cmdSetMag, data, false); err != nil {
 		return err
 	}
 	// commit=1 saves to flash; the firmware needs ~200ms before its magnetism
 	// reads are trustworthy again.
-	time.Sleep(magSettle)
+	if commit {
+		time.Sleep(magSettle)
+	} else {
+		time.Sleep(magWriteGap)
+	}
+	return nil
+}
+
+// setMagAll writes a whole-table image in paged form; 56 = 64-byte report
+// minus the 8-byte header.
+func (k *Keyboard) setMagAll(sub byte, image []byte) error {
+	const payloadSize = 56
+	for off, page := 0, 0; off < len(image); page++ {
+		chunk := image[off:min(off+payloadSize, len(image))]
+		off += payloadSize
+		commit, gap := byte(0), magWriteGap
+		if off >= len(image) {
+			commit, gap = 1, magSettle
+		}
+		data := append([]byte{sub, 1, byte(page), commit, 0, 0, 0}, chunk...)
+		if err := k.send(cmdSetMag, data, false); err != nil {
+			return err
+		}
+		time.Sleep(gap)
+	}
+	return nil
+}
+
+func (k *Keyboard) readbackRetry(check func() (bool, error)) error {
 	for range 5 {
-		cur, err := k.GetActuation()
+		ok, err := check()
 		if err != nil {
 			return err
 		}
-		if cur[key] == raw {
+		if ok {
 			return nil
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	return errors.New("actuation change did not take effect (readback mismatch)")
+	return errors.New("change did not take effect (readback mismatch)")
 }
 
-// SetActuationAll sets every populated key's actuation point in raw units
-// (mm * PrecisionFactor) and returns the number of keys written.
-func (k *Keyboard) SetActuationAll(raw uint16) (int, error) {
-	cur, err := k.GetActuation()
+func (k *Keyboard) setTravelKey(sub byte, key int, raw uint16) error {
+	if raw == 0 {
+		return errors.New("travel 0 marks a position without a switch")
+	}
+	if err := checkKey(key); err != nil {
+		return err
+	}
+	fw := k.uiToFirmware(raw)
+	if err := k.setMagKey(sub, key, true, []byte{byte(fw), byte(fw >> 8)}); err != nil {
+		return err
+	}
+	return k.readbackRetry(func() (bool, error) {
+		vals, err := k.getMagU16(sub)
+		if err != nil {
+			return false, err
+		}
+		return vals[key] == raw, nil
+	})
+}
+
+func (k *Keyboard) setTravelAll(sub byte, raw uint16) (int, error) {
+	press, err := k.getMagU16(subPressTravel)
 	if err != nil {
 		return 0, err
 	}
-	fw := k.uiToFirmware(raw)
 	image := make([]byte, matrixKeys*2)
+	fw := k.uiToFirmware(raw)
 	n := 0
-	for i, v := range cur {
+	for i, v := range press {
 		if v == 0 {
 			continue
 		}
@@ -360,39 +494,343 @@ func (k *Keyboard) SetActuationAll(raw uint16) (int, error) {
 	if n == 0 {
 		return 0, errors.New("no keys found (empty magnetism table)")
 	}
-	const payloadSize = 56
-	for off, page := 0, 0; off < len(image); page++ {
-		chunk := image[off:min(off+payloadSize, len(image))]
-		off += payloadSize
-		commit := byte(0)
-		gap := magWriteGap
-		if off >= len(image) {
-			commit, gap = 1, magSettle
-		}
-		data := append([]byte{subPressTravel, 1, byte(page), commit, 0, 0, 0}, chunk...)
-		if err := k.send(cmdSetMag, data, false); err != nil {
-			return 0, err
-		}
-		time.Sleep(gap)
+	if err := k.setMagAll(sub, image); err != nil {
+		return 0, err
 	}
-	for range 5 {
-		now, err := k.GetActuation()
+	if err := k.readbackRetry(func() (bool, error) {
+		now, err := k.getMagU16(sub)
 		if err != nil {
-			return 0, err
+			return false, err
 		}
-		ok := true
 		for i, v := range now {
-			if cur[i] != 0 && v != raw {
-				ok = false
-				break
+			if press[i] != 0 && v != raw {
+				return false, nil
 			}
 		}
-		if ok {
-			return n, nil
-		}
-		time.Sleep(50 * time.Millisecond)
+		return true, nil
+	}); err != nil {
+		return 0, err
 	}
-	return 0, errors.New("actuation change did not take effect (readback mismatch)")
+	return n, nil
+}
+
+// GetActuation reads the press travel (actuation point) of every matrix
+// position, in raw units (mm * PrecisionFactor). Positions without a switch
+// read 0.
+func (k *Keyboard) GetActuation() ([]uint16, error) {
+	return k.getMagU16(subPressTravel)
+}
+
+// SetActuation sets one key's actuation point in raw units (mm * PrecisionFactor).
+func (k *Keyboard) SetActuation(key int, raw uint16) error {
+	return k.setTravelKey(subPressTravel, key, raw)
+}
+
+// SetActuationAll sets every populated key's actuation point in raw units
+// (mm * PrecisionFactor) and returns the number of keys written.
+func (k *Keyboard) SetActuationAll(raw uint16) (int, error) {
+	return k.setTravelAll(subPressTravel, raw)
+}
+
+func (k *Keyboard) SetRelease(key int, raw uint16) error {
+	return k.setTravelKey(subLiftTravel, key, raw)
+}
+
+func (k *Keyboard) SetReleaseAll(raw uint16) (int, error) {
+	return k.setTravelAll(subLiftTravel, raw)
+}
+
+func (k *Keyboard) SetRTPress(key int, raw uint16) error {
+	return k.setTravelKey(subRTPress, key, raw)
+}
+
+func (k *Keyboard) SetRTPressAll(raw uint16) (int, error) {
+	return k.setTravelAll(subRTPress, raw)
+}
+
+func (k *Keyboard) SetRTLift(key int, raw uint16) error {
+	return k.setTravelKey(subRTLift, key, raw)
+}
+
+func (k *Keyboard) SetRTLiftAll(raw uint16) (int, error) {
+	return k.setTravelAll(subRTLift, raw)
+}
+
+// SetBottomDeadzoneAll sets the bottom dead zone for every populated key;
+// raw 0 disables it. SetTopDeadzoneAll needs firmware >= 1024.
+func (k *Keyboard) SetBottomDeadzoneAll(raw uint16) (int, error) {
+	return k.setTravelAll(subBottomDeadzone, raw)
+}
+
+func (k *Keyboard) SetTopDeadzoneAll(raw uint16) (int, error) {
+	return k.setTravelAll(subTopDeadzone, raw)
+}
+
+func (k *Keyboard) writeKeyMode(key int, full byte) error {
+	if err := k.setMagKey(subKeyMode, key, true, []byte{full}); err != nil {
+		return err
+	}
+	return k.readbackRetry(func() (bool, error) {
+		modes, err := k.getMagU8(subKeyMode)
+		if err != nil {
+			return false, err
+		}
+		return modes[key] == full, nil
+	})
+}
+
+// SetKeyMode sets one key's base trigger mode (see KeyModes), preserving its
+// rapid-trigger flag. Leaving snap-tap mode keeps the bind entries: they only
+// take effect while the key is in snap-tap mode.
+// ponytail: assumes the firmware ignores bind entries outside snap-tap mode;
+// if it does not, clear the pair here like ClearSnap does.
+func (k *Keyboard) SetKeyMode(key int, code byte) error {
+	if err := checkKey(key); err != nil {
+		return err
+	}
+	modes, err := k.getMagU8(subKeyMode)
+	if err != nil {
+		return err
+	}
+	return k.writeKeyMode(key, (modes[key]&rtFlag)|BaseMode(code))
+}
+
+func (k *Keyboard) SetKeyModeAll(code byte) error {
+	modes, err := k.getMagU8(subKeyMode)
+	if err != nil {
+		return err
+	}
+	image := make([]byte, matrixKeys)
+	for i, m := range modes {
+		image[i] = (m & rtFlag) | BaseMode(code)
+	}
+	if err := k.setMagAll(subKeyMode, image); err != nil {
+		return err
+	}
+	return k.readbackRetry(func() (bool, error) {
+		now, err := k.getMagU8(subKeyMode)
+		if err != nil {
+			return false, err
+		}
+		return bytes.Equal(now, image), nil
+	})
+}
+
+func (k *Keyboard) SetRapidTrigger(key int, on bool) error {
+	if err := checkKey(key); err != nil {
+		return err
+	}
+	modes, err := k.getMagU8(subKeyMode)
+	if err != nil {
+		return err
+	}
+	full := modes[key] &^ rtFlag
+	if on {
+		full |= rtFlag
+	}
+	return k.writeKeyMode(key, full)
+}
+
+func (k *Keyboard) SetRapidTriggerAll(on bool) error {
+	modes, err := k.getMagU8(subKeyMode)
+	if err != nil {
+		return err
+	}
+	for i := range modes {
+		if on {
+			modes[i] |= rtFlag
+		} else {
+			modes[i] &^= rtFlag
+		}
+	}
+	if err := k.setMagAll(subKeyMode, modes); err != nil {
+		return err
+	}
+	return k.readbackRetry(func() (bool, error) {
+		now, err := k.getMagU8(subKeyMode)
+		if err != nil {
+			return false, err
+		}
+		return bytes.Equal(now, modes), nil
+	})
+}
+
+// SetModTapTime sets one key's Mod-Tap tap-vs-hold decision time, rounded
+// down to the ModTapStepMs wire step.
+func (k *Keyboard) SetModTapTime(key int, ms int) error {
+	if err := checkKey(key); err != nil {
+		return err
+	}
+	if ms < 0 || ms > 255*ModTapStepMs {
+		return fmt.Errorf("mod-tap time %dms out of range 0..%dms", ms, 255*ModTapStepMs)
+	}
+	steps := byte(ms / ModTapStepMs)
+	if err := k.setMagKey(subModTapTime, key, true, []byte{steps}); err != nil {
+		return err
+	}
+	return k.readbackRetry(func() (bool, error) {
+		times, err := k.getMagU8(subModTapTime)
+		if err != nil {
+			return false, err
+		}
+		return times[key] == steps, nil
+	})
+}
+
+func (k *Keyboard) GetSnapBinds() ([]byte, error) {
+	return k.getMagU8(subSnapTap)
+}
+
+// SetSnapPair binds two keys as a snap-tap (SOCD) pair.
+func (k *Keyboard) SetSnapPair(a, b int) error {
+	if err := checkKey(a); err != nil {
+		return err
+	}
+	if err := checkKey(b); err != nil {
+		return err
+	}
+	if a == b {
+		return errors.New("a snap-tap pair needs two different keys")
+	}
+	modes, err := k.getMagU8(subKeyMode)
+	if err != nil {
+		return err
+	}
+	for _, key := range [2]int{a, b} {
+		if err := k.writeKeyMode(key, (modes[key]&rtFlag)|modeSnapTap); err != nil {
+			return err
+		}
+	}
+	// Only the last write commits; see setMagKey.
+	if err := k.setMagKey(subSnapTap, a, false, []byte{byte(b)}); err != nil {
+		return err
+	}
+	return k.setMagKey(subSnapTap, b, true, []byte{byte(a)})
+}
+
+func (k *Keyboard) ClearSnap(key int) error {
+	if err := checkKey(key); err != nil {
+		return err
+	}
+	binds, err := k.getMagU8(subSnapTap)
+	if err != nil {
+		return err
+	}
+	modes, err := k.getMagU8(subKeyMode)
+	if err != nil {
+		return err
+	}
+	if BaseMode(modes[key]) == modeSnapTap {
+		if err := k.writeKeyMode(key, (modes[key]&rtFlag)|modeNormal); err != nil {
+			return err
+		}
+	}
+	partner := binds[key]
+	valid := partner != SnapTapUnbound && int(partner) < matrixKeys
+	if valid && BaseMode(modes[partner]) == modeSnapTap {
+		if err := k.writeKeyMode(int(partner), (modes[partner]&rtFlag)|modeNormal); err != nil {
+			return err
+		}
+	}
+	// !valid: without a partner this is the only write, so it must commit.
+	if err := k.setMagKey(subSnapTap, key, !valid, []byte{SnapTapUnbound}); err != nil {
+		return err
+	}
+	if !valid {
+		return nil
+	}
+	return k.setMagKey(subSnapTap, int(partner), true, []byte{SnapTapUnbound})
+}
+
+// SetDKSTravel sets the DKS trigger-point travel. The key must be in DKS
+// mode (SetKeyMode) for it to take effect.
+func (k *Keyboard) SetDKSTravel(key int, raw uint16) error {
+	return k.setTravelKey(subDKSTravel, key, raw)
+}
+
+// SetDKSModes writes the four packed DKS binding-row bytes. The key must be
+// in DKS mode (SetKeyMode) for them to take effect.
+func (k *Keyboard) SetDKSModes(key int, modes [4]byte) error {
+	if err := k.setMagKey(subDKSModesSet, key, true, modes[:]); err != nil {
+		return err
+	}
+	return k.readbackRetry(func() (bool, error) {
+		blob, err := k.getMagBlob(subDKSModesGet, 8)
+		if err != nil {
+			return false, err
+		}
+		return DKSModesFor(blob, key) == modes, nil
+	})
+}
+
+func DKSModesFor(blob []byte, key int) [4]byte {
+	var out [4]byte
+	for i := range out {
+		if off := i*matrixKeys + key; off < len(blob) {
+			out[i] = blob[off]
+		}
+	}
+	return out
+}
+
+// Triggers holds every key's trigger configuration, indexed by matrix
+// position. Optional tables read as zero on unsupported firmware.
+type Triggers struct {
+	Modes                       []byte
+	Press, Lift                 []uint16
+	RTPress, RTLift             []uint16
+	BottomDeadzone, TopDeadzone []uint16
+	DKSTravel                   []uint16
+	DKSModes                    []byte
+	ModTapMs                    []int
+	SnapPartner                 []byte
+}
+
+func (k *Keyboard) GetTriggers() (*Triggers, error) {
+	t := &Triggers{}
+	var err error
+	if t.Modes, err = k.getMagU8(subKeyMode); err != nil {
+		return nil, err
+	}
+	if t.Press, err = k.getMagU16(subPressTravel); err != nil {
+		return nil, err
+	}
+	if t.Lift, err = k.getMagU16(subLiftTravel); err != nil {
+		return nil, err
+	}
+	// Optional sub-commands: older firmware echoes the request frame instead
+	// of answering, so failures read as zero-filled tables.
+	optU16 := func(sub byte) []uint16 {
+		v, err := k.getMagU16(sub)
+		if err != nil {
+			return make([]uint16, matrixKeys)
+		}
+		return v
+	}
+	optU8 := func(sub byte) []byte {
+		v, err := k.getMagU8(sub)
+		if err != nil {
+			return make([]byte, matrixKeys)
+		}
+		return v
+	}
+	t.RTPress = optU16(subRTPress)
+	t.RTLift = optU16(subRTLift)
+	t.BottomDeadzone = optU16(subBottomDeadzone)
+	t.TopDeadzone = optU16(subTopDeadzone)
+	t.DKSTravel = optU16(subDKSTravel)
+	if blob, err := k.getMagBlob(subDKSModesGet, 8); err == nil {
+		t.DKSModes = blob
+	} else {
+		t.DKSModes = make([]byte, 8*reportSize)
+	}
+	steps := optU8(subModTapTime)
+	t.ModTapMs = make([]int, len(steps))
+	for i, s := range steps {
+		t.ModTapMs[i] = int(s) * ModTapStepMs
+	}
+	t.SnapPartner = optU8(subSnapTap)
+	return t, nil
 }
 
 func ParseMode(s string) (byte, error) {

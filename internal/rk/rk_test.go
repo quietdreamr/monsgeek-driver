@@ -105,3 +105,31 @@ func TestParseModeColor(t *testing.T) {
 		t.Fatal(`ParseColor("red") should fail`)
 	}
 }
+
+func TestKeyModeHelpers(t *testing.T) {
+	if c, err := ParseKeyMode(" SnapTap "); err != nil || c != modeSnapTap {
+		t.Fatalf(`ParseKeyMode("SnapTap") = %d, %v`, c, err)
+	}
+	if _, err := ParseKeyMode("rapid"); err == nil {
+		t.Fatal(`ParseKeyMode("rapid") should fail`)
+	}
+	if KeyModeName(modeDKS|rtFlag) != "dks" {
+		t.Fatalf("KeyModeName must ignore the RT flag, got %q", KeyModeName(modeDKS|rtFlag))
+	}
+	if BaseMode(modeSnapTap|rtFlag) != modeSnapTap {
+		t.Fatal("BaseMode must strip the rapid-trigger flag")
+	}
+}
+
+func TestDKSModesFor(t *testing.T) {
+	blob := make([]byte, 512)
+	blob[7] = 0x09
+	blob[128+7] = 0x15
+	if got := DKSModesFor(blob, 7); got != [4]byte{0x09, 0x15, 0, 0} {
+		t.Fatalf("DKSModesFor: got % 02X", got)
+	}
+	// Short blob (unsupported firmware reads zero): no panic, missing rows are 0.
+	if got := DKSModesFor(blob[:64], 7); got != [4]byte{0x09, 0, 0, 0} {
+		t.Fatalf("DKSModesFor on short blob: got % 02X", got)
+	}
+}

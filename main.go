@@ -12,9 +12,13 @@ import (
 	"monsgeek-rgb/internal/rk"
 )
 
-func main() {
-	if len(os.Args) < 2 {
-		fmt.Println(`usage: monsgeek-rgb <command>
+func fatal(v any) {
+	fmt.Fprintln(os.Stderr, v)
+	os.Exit(1)
+}
+
+func usage() {
+	fmt.Println(`usage: monsgeek-rgb <command>
   probe                  identify keyboard (device id, firmware version)
   get                    show current RGB settings
   modes                  list LED modes
@@ -25,24 +29,134 @@ func main() {
      -color RRGGBB
      -dazzle               rainbow color cycle (ignores color)
   actuation get [key]     show hall-effect actuation point(s) in mm
-                         (key = matrix index; lists all keys when omitted)
   actuation set <mm> [key]
-                         set actuation for one key, or all keys`)
-		os.Exit(2)
+                         set actuation for one key, or all keys
+  triggers [key]          show trigger settings (mode, RT, release, ...)
+  mode <NAME> [key]       base trigger mode: normal, dks, modtap, togglehold,
+                         toggledots, snaptap
+  rt <on|off> [key]       rapid trigger flag
+  rt-press <mm> [key]     rapid trigger press sensitivity
+  rt-lift <mm> [key]      rapid trigger lift sensitivity
+  release <mm> [key]      release point
+  deadzone <bottom|top> <mm>
+                         dead zone travel, all keys (0 = disabled)
+  modtap <key> <ms>       mod-tap tap/hold decision time
+  snap                    list snap-tap (SOCD) pairs
+  snap <a> <b>            bind two keys as a snap-tap pair
+  snap clear <key>        remove a key's snap-tap binding
+  dks <key> travel <mm>   DKS trigger-point travel (needs "mode dks <key>")
+  dks <key> modes <b0> <b1> <b2> <b3>
+                         DKS packed binding-row bytes`)
+	os.Exit(2)
+}
+
+type mmUnit struct {
+	factor int
+	format string
+}
+
+func mmUnitFor(kb *rk.Keyboard) (mmUnit, error) {
+	factor, err := kb.PrecisionFactor()
+	if err != nil {
+		return mmUnit{}, err
+	}
+	decimals := map[int]int{10: 1, 100: 2, 200: 3, 1000: 3}[factor]
+	return mmUnit{factor: factor, format: fmt.Sprintf("%%.%dfmm", decimals)}, nil
+}
+
+func (u mmUnit) mm(raw uint16) string {
+	return fmt.Sprintf(u.format, float64(raw)/float64(u.factor))
+}
+
+func (u mmUnit) parse(s string, allowZero bool) (uint16, error) {
+	mm, err := strconv.ParseFloat(s, 64)
+	if err != nil || mm < 0 || mm > 4 {
+		return 0, fmt.Errorf("bad value %q, want 0..4mm", s)
+	}
+	if mm == 0 && !allowZero {
+		return 0, fmt.Errorf("bad value %q, want > 0mm", s)
+	}
+	raw := uint16(mm*float64(u.factor) + 0.5)
+	if raw == 0 && !allowZero {
+		return 0, fmt.Errorf("value %q is below the minimum step (%s)", s, u.mm(1))
+	}
+	return raw, nil
+}
+
+func parseKey(s string) (int, error) {
+	key, err := strconv.Atoi(s)
+	if err != nil || key < 0 || key >= rk.MatrixKeys {
+		return 0, fmt.Errorf("bad key %q, want 0..%d", s, rk.MatrixKeys-1)
+	}
+	return key, nil
+}
+
+func parseByte(s string) (byte, error) {
+	v, err := strconv.ParseUint(s, 0, 8)
+	if err != nil {
+		return 0, fmt.Errorf("bad byte %q", s)
+	}
+	return byte(v), nil
+}
+
+func travelArgs(u mmUnit, args []string) (raw uint16, key int, all bool, err error) {
+	if len(args) < 1 {
+		return 0, 0, false, fmt.Errorf("missing <mm> argument")
+	}
+	raw, err = u.parse(args[0], false)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if len(args) > 1 {
+		key, err = parseKey(args[1])
+		if err != nil {
+			return 0, 0, false, err
+		}
+		return raw, key, false, nil
+	}
+	return raw, 0, true, nil
+}
+
+func printTrigger(t *rk.Triggers, key int, u mmUnit) {
+	rt := "off"
+	if t.Modes[key]&rk.RTFlag != 0 {
+		rt = "on"
+	}
+	fmt.Printf("mode:             %s (rapid trigger %s)\n", rk.KeyModeName(t.Modes[key]), rt)
+	fmt.Printf("actuation:        %s (raw %d)\n", u.mm(t.Press[key]), t.Press[key])
+	fmt.Printf("release:          %s\n", u.mm(t.Lift[key]))
+	fmt.Printf("rt press:         %s\n", u.mm(t.RTPress[key]))
+	fmt.Printf("rt lift:          %s\n", u.mm(t.RTLift[key]))
+	fmt.Printf("bottom deadzone:  %s\n", u.mm(t.BottomDeadzone[key]))
+	fmt.Printf("top deadzone:     %s\n", u.mm(t.TopDeadzone[key]))
+	if t.ModTapMs[key] > 0 {
+		fmt.Printf("mod-tap time:     %dms\n", t.ModTapMs[key])
+	}
+	if p := t.SnapPartner[key]; p != rk.SnapTapUnbound && int(p) < rk.MatrixKeys {
+		fmt.Printf("snap-tap partner: key %d\n", p)
+	}
+	if rk.BaseMode(t.Modes[key]) == rk.ModeDKS && t.DKSTravel[key] > 0 {
+		m := rk.DKSModesFor(t.DKSModes, key)
+		fmt.Printf("dks travel:       %s\ndks modes:        %02X %02X %02X %02X\n",
+			u.mm(t.DKSTravel[key]), m[0], m[1], m[2], m[3])
+	}
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
 	}
 	kb, err := rk.Open()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		fatal(err)
 	}
-	defer kb.Close()
+	defer func() { _ = kb.Close() }()
 
 	switch os.Args[1] {
 	case "probe":
 		id, ver, err := kb.Probe()
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			fatal(err)
 		}
 		fmt.Printf("device id: %d (0x%04X), firmware version %d\n", id, id, ver)
 	case "modes":
@@ -52,16 +166,14 @@ func main() {
 	case "get":
 		p, err := kb.GetLED()
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			fatal(err)
 		}
 		fmt.Printf("mode: %s\nbrightness: %d\nspeed: %d\ncolor: %02X%02X%02X\ndazzle: %v\n",
 			rk.LedModes[p.Mode], p.Brightness, p.Speed, p.R, p.G, p.B, p.Dazzle)
 	case "set":
 		p, err := kb.GetLED()
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			fatal(err)
 		}
 		fs := flag.NewFlagSet("set", flag.ExitOnError)
 		mode := fs.String("mode", "", "")
@@ -73,8 +185,7 @@ func main() {
 		if *mode != "" {
 			p.Mode, err = rk.ParseMode(*mode)
 			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				os.Exit(1)
+				fatal(err)
 			}
 		}
 		if *brightness >= 0 {
@@ -86,14 +197,12 @@ func main() {
 		if *color != "" {
 			p.R, p.G, p.B, err = rk.ParseColor(*color)
 			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				os.Exit(1)
+				fatal(err)
 			}
 		}
 		p.Dazzle = *dazzle
 		if err := kb.SetLED(p); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			fatal(err)
 		}
 		fmt.Printf("ok: %s, brightness %d, speed %d, %02X%02X%02X, dazzle %v\n",
 			rk.LedModes[p.Mode], p.Brightness, p.Speed, p.R, p.G, p.B, p.Dazzle)
@@ -102,36 +211,28 @@ func main() {
 			fmt.Fprintln(os.Stderr, "usage: monsgeek-rgb actuation <get|set> ...\n  get [key]      show actuation point(s) in mm\n  set <mm> [key] set one key (matrix index), or all keys")
 			os.Exit(2)
 		}
-		factor, err := kb.PrecisionFactor()
+		u, err := mmUnitFor(kb)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		decimals := map[int]int{10: 1, 100: 2, 200: 3, 1000: 3}[factor]
-		mmFmt := fmt.Sprintf("%%.%dfmm", decimals)
-		mmStr := func(raw uint16) string {
-			return fmt.Sprintf(mmFmt, float64(raw)/float64(factor))
+			fatal(err)
 		}
 		switch os.Args[2] {
 		case "get":
 			vals, err := kb.GetActuation()
 			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				os.Exit(1)
+				fatal(err)
 			}
 			if len(os.Args) >= 4 {
-				key, err := strconv.Atoi(os.Args[3])
-				if err != nil || key < 0 || key >= len(vals) {
-					fmt.Fprintf(os.Stderr, "bad key %q, want 0..%d\n", os.Args[3], len(vals)-1)
-					os.Exit(2)
+				key, err := parseKey(os.Args[3])
+				if err != nil {
+					fatal(err)
 				}
-				fmt.Printf("key %d: %s (raw %d)\n", key, mmStr(vals[key]), vals[key])
+				fmt.Printf("key %d: %s (raw %d)\n", key, u.mm(vals[key]), vals[key])
 				break
 			}
 			n := 0
 			for i, v := range vals {
 				if v != 0 {
-					fmt.Printf("%3d  %s\n", i, mmStr(v))
+					fmt.Printf("%3d  %s\n", i, u.mm(v))
 					n++
 				}
 			}
@@ -143,35 +244,278 @@ func main() {
 				fmt.Fprintln(os.Stderr, "usage: monsgeek-rgb actuation set <mm> [key]")
 				os.Exit(2)
 			}
-			mm, err := strconv.ParseFloat(os.Args[3], 64)
-			if err != nil || mm <= 0 || mm > 4 {
-				fmt.Fprintf(os.Stderr, "bad actuation %q, want 0..4mm\n", os.Args[3])
-				os.Exit(2)
-			}
-			raw := uint16(mm*float64(factor) + 0.5)
-			if raw == 0 {
-				fmt.Fprintf(os.Stderr, "actuation %q is below the minimum step (%s)\n", os.Args[3], mmStr(1))
-				os.Exit(2)
+			raw, err := u.parse(os.Args[3], false)
+			if err != nil {
+				fatal(err)
 			}
 			if len(os.Args) >= 5 {
-				key, err := strconv.Atoi(os.Args[4])
+				key, err := parseKey(os.Args[4])
 				if err != nil {
-					fmt.Fprintf(os.Stderr, "bad key %q\n", os.Args[4])
-					os.Exit(2)
+					fatal(err)
 				}
 				if err := kb.SetActuation(key, raw); err != nil {
-					fmt.Fprintln(os.Stderr, err)
-					os.Exit(1)
+					fatal(err)
 				}
-				fmt.Printf("ok: key %d actuation %s\n", key, mmStr(raw))
+				fmt.Printf("ok: key %d actuation %s\n", key, u.mm(raw))
 				break
 			}
 			n, err := kb.SetActuationAll(raw)
 			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				os.Exit(1)
+				fatal(err)
 			}
-			fmt.Printf("ok: %d keys set to %s\n", n, mmStr(raw))
+			fmt.Printf("ok: %d keys set to %s\n", n, u.mm(raw))
+		}
+	case "triggers":
+		t, err := kb.GetTriggers()
+		if err != nil {
+			fatal(err)
+		}
+		u, err := mmUnitFor(kb)
+		if err != nil {
+			fatal(err)
+		}
+		if len(os.Args) >= 3 {
+			key, err := parseKey(os.Args[2])
+			if err != nil {
+				fatal(err)
+			}
+			printTrigger(t, key, u)
+			break
+		}
+		fmt.Printf("%3s  %-11s %3s  %-7s %-7s %-7s %-7s %-7s %-7s %-6s %-5s\n",
+			"key", "mode", "rt", "press", "release", "rtpress", "rtlift", "b-dz", "t-dz", "mt", "snap")
+		for i, press := range t.Press {
+			if press == 0 {
+				continue
+			}
+			rt := "off"
+			if t.Modes[i]&rk.RTFlag != 0 {
+				rt = "on"
+			}
+			mt := "-"
+			if t.ModTapMs[i] > 0 {
+				mt = strconv.Itoa(t.ModTapMs[i])
+			}
+			snap := "-"
+			if p := t.SnapPartner[i]; p != rk.SnapTapUnbound && int(p) < rk.MatrixKeys {
+				snap = strconv.Itoa(int(p))
+			}
+			line := fmt.Sprintf("%3d  %-11s %3s  %-7s %-7s %-7s %-7s %-7s %-7s %-6s %-5s",
+				i, rk.KeyModeName(t.Modes[i]), rt,
+				u.mm(press), u.mm(t.Lift[i]), u.mm(t.RTPress[i]), u.mm(t.RTLift[i]),
+				u.mm(t.BottomDeadzone[i]), u.mm(t.TopDeadzone[i]), mt, snap)
+			if rk.BaseMode(t.Modes[i]) == rk.ModeDKS && t.DKSTravel[i] > 0 {
+				m := rk.DKSModesFor(t.DKSModes, i)
+				line += fmt.Sprintf("  dks %s [%02X %02X %02X %02X]",
+					u.mm(t.DKSTravel[i]), m[0], m[1], m[2], m[3])
+			}
+			fmt.Println(line)
+		}
+	case "mode":
+		if len(os.Args) < 3 {
+			fmt.Fprintln(os.Stderr, "usage: monsgeek-rgb mode <normal|dks|modtap|togglehold|toggledots|snaptap> [key]")
+			os.Exit(2)
+		}
+		code, err := rk.ParseKeyMode(os.Args[2])
+		if err != nil {
+			fatal(err)
+		}
+		if len(os.Args) >= 4 {
+			key, err := parseKey(os.Args[3])
+			if err != nil {
+				fatal(err)
+			}
+			if err := kb.SetKeyMode(key, code); err != nil {
+				fatal(err)
+			}
+			fmt.Printf("ok: key %d mode %s\n", key, os.Args[2])
+			break
+		}
+		if err := kb.SetKeyModeAll(code); err != nil {
+			fatal(err)
+		}
+		fmt.Printf("ok: all keys mode %s\n", os.Args[2])
+	case "rt":
+		if len(os.Args) < 3 || (os.Args[2] != "on" && os.Args[2] != "off") {
+			fmt.Fprintln(os.Stderr, "usage: monsgeek-rgb rt <on|off> [key]")
+			os.Exit(2)
+		}
+		on := os.Args[2] == "on"
+		if len(os.Args) >= 4 {
+			key, err := parseKey(os.Args[3])
+			if err != nil {
+				fatal(err)
+			}
+			if err := kb.SetRapidTrigger(key, on); err != nil {
+				fatal(err)
+			}
+			fmt.Printf("ok: key %d rapid trigger %s\n", key, os.Args[2])
+			break
+		}
+		if err := kb.SetRapidTriggerAll(on); err != nil {
+			fatal(err)
+		}
+		fmt.Printf("ok: rapid trigger %s on all keys\n", os.Args[2])
+	case "rt-press", "rt-lift", "release":
+		u, err := mmUnitFor(kb)
+		if err != nil {
+			fatal(err)
+		}
+		raw, key, all, err := travelArgs(u, os.Args[2:])
+		if err != nil {
+			fatal(err)
+		}
+		setKey := map[string]func(int, uint16) error{
+			"rt-press": kb.SetRTPress,
+			"rt-lift":  kb.SetRTLift,
+			"release":  kb.SetRelease,
+		}[os.Args[1]]
+		setAll := map[string]func(uint16) (int, error){
+			"rt-press": kb.SetRTPressAll,
+			"rt-lift":  kb.SetRTLiftAll,
+			"release":  kb.SetReleaseAll,
+		}[os.Args[1]]
+		if all {
+			n, err := setAll(raw)
+			if err != nil {
+				fatal(err)
+			}
+			fmt.Printf("ok: %d keys %s %s\n", n, os.Args[1], u.mm(raw))
+			break
+		}
+		if err := setKey(key, raw); err != nil {
+			fatal(err)
+		}
+		fmt.Printf("ok: key %d %s %s\n", key, os.Args[1], u.mm(raw))
+	case "deadzone":
+		if len(os.Args) < 4 || (os.Args[2] != "bottom" && os.Args[2] != "top") {
+			fmt.Fprintln(os.Stderr, "usage: monsgeek-rgb deadzone <bottom|top> <mm>")
+			os.Exit(2)
+		}
+		u, err := mmUnitFor(kb)
+		if err != nil {
+			fatal(err)
+		}
+		raw, err := u.parse(os.Args[3], true)
+		if err != nil {
+			fatal(err)
+		}
+		set := kb.SetBottomDeadzoneAll
+		side := "bottom"
+		if os.Args[2] == "top" {
+			set = kb.SetTopDeadzoneAll
+			side = "top"
+		}
+		n, err := set(raw)
+		if err != nil {
+			fatal(err)
+		}
+		fmt.Printf("ok: %d keys %s deadzone %s\n", n, side, u.mm(raw))
+	case "modtap":
+		if len(os.Args) < 4 {
+			fmt.Fprintln(os.Stderr, "usage: monsgeek-rgb modtap <key> <ms>")
+			os.Exit(2)
+		}
+		key, err := parseKey(os.Args[2])
+		if err != nil {
+			fatal(err)
+		}
+		ms, err := strconv.Atoi(os.Args[3])
+		if err != nil {
+			fatal(fmt.Errorf("bad time %q", os.Args[3]))
+		}
+		if err := kb.SetModTapTime(key, ms); err != nil {
+			fatal(err)
+		}
+		fmt.Printf("ok: key %d mod-tap time %dms\n", key, ms/rk.ModTapStepMs*rk.ModTapStepMs)
+	case "snap":
+		switch {
+		case len(os.Args) == 4 && os.Args[2] == "clear":
+			key, err := parseKey(os.Args[3])
+			if err != nil {
+				fatal(err)
+			}
+			if err := kb.ClearSnap(key); err != nil {
+				fatal(err)
+			}
+			fmt.Printf("ok: cleared snap-tap binding for key %d\n", key)
+		case len(os.Args) == 4:
+			a, err := parseKey(os.Args[2])
+			if err != nil {
+				fatal(err)
+			}
+			b, err := parseKey(os.Args[3])
+			if err != nil {
+				fatal(err)
+			}
+			if err := kb.SetSnapPair(a, b); err != nil {
+				fatal(err)
+			}
+			fmt.Printf("ok: keys %d <-> %d bound as snap-tap pair\n", a, b)
+		case len(os.Args) == 2:
+			binds, err := kb.GetSnapBinds()
+			if err != nil {
+				fatal(err)
+			}
+			n := 0
+			for i, p := range binds {
+				if p != rk.SnapTapUnbound && int(p) < rk.MatrixKeys {
+					fmt.Printf("key %2d <-> %d\n", i, p)
+					n++
+				}
+			}
+			if n == 0 {
+				fmt.Println("no snap-tap bindings")
+			}
+		default:
+			fmt.Fprintln(os.Stderr, "usage: monsgeek-rgb snap [<a> <b> | clear <key>]")
+			os.Exit(2)
+		}
+	case "dks":
+		if len(os.Args) < 4 || (os.Args[3] != "travel" && os.Args[3] != "modes") {
+			fmt.Fprintln(os.Stderr, "usage: monsgeek-rgb dks <key> travel <mm>\n       monsgeek-rgb dks <key> modes <b0> <b1> <b2> <b3>")
+			os.Exit(2)
+		}
+		key, err := parseKey(os.Args[2])
+		if err != nil {
+			fatal(err)
+		}
+		switch os.Args[3] {
+		case "travel":
+			if len(os.Args) < 5 {
+				fmt.Fprintln(os.Stderr, "usage: monsgeek-rgb dks <key> travel <mm>")
+				os.Exit(2)
+			}
+			u, err := mmUnitFor(kb)
+			if err != nil {
+				fatal(err)
+			}
+			raw, err := u.parse(os.Args[4], false)
+			if err != nil {
+				fatal(err)
+			}
+			if err := kb.SetDKSTravel(key, raw); err != nil {
+				fatal(err)
+			}
+			fmt.Printf("ok: key %d dks travel %s\n", key, u.mm(raw))
+		case "modes":
+			if len(os.Args) < 8 {
+				fmt.Fprintln(os.Stderr, "usage: monsgeek-rgb dks <key> modes <b0> <b1> <b2> <b3>")
+				os.Exit(2)
+			}
+			var modes [4]byte
+			for i := range modes {
+				b, err := parseByte(os.Args[4+i])
+				if err != nil {
+					fatal(err)
+				}
+				modes[i] = b
+			}
+			if err := kb.SetDKSModes(key, modes); err != nil {
+				fatal(err)
+			}
+			fmt.Printf("ok: key %d dks modes %02X %02X %02X %02X\n",
+				key, modes[0], modes[1], modes[2], modes[3])
 		}
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n", os.Args[1])

@@ -23,6 +23,51 @@ func TestBuildFrameChecksum(t *testing.T) {
 	}
 }
 
+func TestMagnetismFrames(t *testing.T) {
+	// Per-key "simple" SET: header [sub,0,key,commit,0,0] with the checksum
+	// slot at data[6] between header and the u16 payload.
+	f := buildFrame(cmdSetMag, []byte{subPressTravel, 0, 5, 1, 0, 0, 0, 0x14, 0x00}, false)
+	sum := cmdSetMag + subPressTravel + 0 + 5 + 1
+	if f[7] != byte(255-sum) {
+		t.Fatalf("per-key checksum: got %02X, want %02X", f[7], 255-sum)
+	}
+	if f[8] != 0x14 || f[9] != 0x00 {
+		t.Fatalf("payload must land after the checksum: got %02X %02X", f[8], f[9])
+	}
+
+	// Paged GET: [sub, flag=1, page].
+	f = buildFrame(cmdGetMag, []byte{subPressTravel, 1, 2}, false)
+	if f[1] != subPressTravel || f[2] != 1 || f[3] != 2 {
+		t.Fatalf("GET header: got % 02X", f[1:4])
+	}
+	if f[7] != byte(255-(cmdGetMag+subPressTravel+1+2)) {
+		t.Fatalf("GET checksum: got %02X", f[7])
+	}
+
+	// Paged SET: payload also starts after the checksum slot.
+	f = buildFrame(cmdSetMag, []byte{subPressTravel, 1, 0, 0, 0, 0, 0, 0xAA, 0xBB}, false)
+	if f[8] != 0xAA || f[9] != 0xBB {
+		t.Fatalf("paged payload: got %02X %02X", f[8], f[9])
+	}
+}
+
+func TestActuationOffsets(t *testing.T) {
+	ry := &Keyboard{}
+	yc := &Keyboard{pid: 0x4035}
+	if ry.uiToFirmware(150) != 150 || ry.firmwareToUI(150) != 150 {
+		t.Fatal("RY5088 boards must store travel values unchanged")
+	}
+	if yc.uiToFirmware(150) != 149 || yc.firmwareToUI(149) != 150 {
+		t.Fatal("YiChip boards must shift travel values by one step")
+	}
+	if yc.uiToFirmware(1) != 0 {
+		t.Fatal("YiChip minimum travel must map to firmware 0")
+	}
+	if yc.firmwareToUI(0) != 0 || ry.firmwareToUI(0) != 0 {
+		t.Fatal("firmware 0 must stay 0: it marks a position without a switch")
+	}
+}
+
 func TestIsVendorConfig(t *testing.T) {
 	// Observed on the keyboard's config interface: Usage Page 0xFFFF, Usage 0x02.
 	if !isVendorConfig([]byte{0x06, 0xFF, 0xFF, 0x09, 0x02}) {

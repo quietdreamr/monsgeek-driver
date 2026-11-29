@@ -25,6 +25,8 @@ const (
 	cmdGetUsbVer  = 0x8F
 	cmdGetLed     = 0x87
 	cmdSetLed     = 0x07
+	cmdGetUserPic = 0x8C
+	cmdSetUserPic = 0x0C
 	speedMax      = 4
 	brightnessMax = 4
 	dazzleOn      = 7
@@ -61,6 +63,15 @@ const (
 	modeToggleDots = 0x05
 	modeSnapTap    = 0x07
 )
+
+// Userpic: per-key RGB stored in flash, 126 matrix positions (21 columns x 6
+// rows) with one RGB triple each.
+const (
+	userPicMode  = 13 // LedModes index of "userpicture"
+	userPicKeys  = 126
+	userPicSize  = 378
+	userPicSlots = 5
+)
 const (
 	SpeedMax       = speedMax
 	BrightnessMax  = brightnessMax
@@ -69,6 +80,8 @@ const (
 	ModeDKS        = modeDKS
 	ModTapStepMs   = 10
 	SnapTapUnbound = 0xFF
+	UserPicKeys    = userPicKeys
+	UserPicSlots   = userPicSlots
 )
 
 var LedModes = []string{
@@ -117,11 +130,12 @@ func KeyModeName(code byte) string {
 }
 
 type LEDParams struct {
-	Mode       byte
-	Speed      byte // 0 = slow, 4 = fast
-	Brightness byte
-	Dazzle     bool
-	R, G, B    byte
+	Mode        byte
+	Speed       byte // 0 = slow, 4 = fast
+	Brightness  byte
+	Dazzle      bool
+	R, G, B     byte
+	UserPicSlot byte
 }
 
 func ioc(dir, nr byte, size int) uintptr {
@@ -250,13 +264,14 @@ func (k *Keyboard) GetLED() (*LEDParams, error) {
 		return nil, err
 	}
 	p := &LEDParams{
-		Mode:       resp[2],
-		Speed:      speedMax - min(resp[3], speedMax),
-		Brightness: resp[4],
-		Dazzle:     resp[5]&0x0F == dazzleOn,
-		R:          resp[6],
-		G:          resp[7],
-		B:          resp[8],
+		Mode:        resp[2],
+		Speed:       speedMax - min(resp[3], speedMax),
+		Brightness:  resp[4],
+		Dazzle:      resp[5]&0x0F == dazzleOn,
+		R:           resp[6],
+		G:           resp[7],
+		B:           resp[8],
+		UserPicSlot: resp[5] >> 4,
 	}
 	if p.Mode >= byte(len(LedModes)) {
 		return nil, fmt.Errorf("unknown LED mode %d", p.Mode)
@@ -268,6 +283,13 @@ func (k *Keyboard) SetLED(p *LEDParams) error {
 	opt := byte(dazzleOff)
 	if p.Dazzle {
 		opt = dazzleOn
+	}
+	if p.Mode == userPicMode {
+		// Userpicture mode: the option byte carries the slot number in its
+		// high nibble, and the vendor driver sends a fixed (0, 200, 200) color.
+		p.UserPicSlot = min(p.UserPicSlot, byte(userPicSlots-1))
+		p.R, p.G, p.B = 0, 200, 200
+		opt = p.UserPicSlot << 4
 	}
 	data := []byte{p.Mode, speedMax - min(p.Speed, speedMax), min(p.Brightness, brightnessMax), opt, p.R, p.G, p.B}
 	if err := k.send(cmdSetLed, data, true); err != nil {
@@ -286,6 +308,66 @@ func (k *Keyboard) SetLED(p *LEDParams) error {
 		time.Sleep(50 * time.Millisecond)
 	}
 	return errors.New("change did not take effect (readback mismatch)")
+}
+
+func (k *Keyboard) checkUserPic(slot int) error {
+	if k.yiChip() {
+		return errors.New("per-key RGB (userpic) is not available on YiChip boards")
+	}
+	if slot < 0 || slot >= userPicSlots {
+		return fmt.Errorf("userpic slot %d out of range 0..%d", slot, userPicSlots-1)
+	}
+	return nil
+}
+
+// GetUserPic downloads a userpic slot: one RGB triple per matrix position,
+// key i at data[3i:3i+3].
+func (k *Keyboard) GetUserPic(slot int) ([]byte, error) {
+	if err := k.checkUserPic(slot); err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, userPicSize)
+	for block := 0; len(out) < userPicSize; block++ {
+		resp, err := k.queryPage(cmdGetUserPic, []byte{byte(slot), 0xFF, byte(block)})
+		if err != nil {
+			return nil, fmt.Errorf("reading userpic slot %d: %w", slot, err)
+		}
+		out = append(out, resp...)
+	}
+	return out[:userPicSize], nil
+}
+
+// SetUserPic uploads a userpic slot with the same layout as GetUserPic.
+func (k *Keyboard) SetUserPic(slot int, data []byte) error {
+	if err := k.checkUserPic(slot); err != nil {
+		return err
+	}
+	if len(data) > userPicSize {
+		return fmt.Errorf("userpic data is %d bytes, a slot holds %d", len(data), userPicSize)
+	}
+	image := make([]byte, userPicSize)
+	copy(image, data)
+	const pageSize = 56
+	pages := (userPicSize + pageSize - 1) / pageSize
+	for page := 0; page < pages; page++ {
+		chunk := image[page*pageSize : min((page+1)*pageSize, userPicSize)]
+		last := byte(0)
+		if page == pages-1 {
+			last = 1
+		}
+		header := []byte{byte(slot), 0xFF, byte(page), byte(len(chunk)), last, 0, 0}
+		if err := k.send(cmdSetUserPic, append(header, chunk...), false); err != nil {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return k.readbackRetry(func() (bool, error) {
+		now, err := k.GetUserPic(slot)
+		if err != nil {
+			return false, err
+		}
+		return bytes.Equal(now, image), nil
+	})
 }
 
 // Firmware without per-key magnetism support answers GET_MULTI_MAGNETISM

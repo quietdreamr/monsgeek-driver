@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 
 	"monsgeek-rgb/internal/rk"
 )
@@ -46,7 +47,14 @@ func usage() {
   snap clear <key>        remove a key's snap-tap binding
   dks <key> travel <mm>   DKS trigger-point travel (needs "mode dks <key>")
   dks <key> modes <b0> <b1> <b2> <b3>
-                         DKS packed binding-row bytes`)
+  dks <key> modes <b0> <b1> <b2> <b3>
+                         DKS packed binding-row bytes
+  rgb <slot> get [key]   show a slot's per-key colors (slot 0-4)
+  rgb <slot> set <RRGGBB> [key ...]
+                         fill the whole slot (or listed keys) with one color
+  rgb <slot> set <key>=<RRGGBB> ...
+                         set individual key colors
+  rgb <slot> apply       display a slot (LED mode "userpicture")`)
 	os.Exit(2)
 }
 
@@ -87,6 +95,14 @@ func parseKey(s string) (int, error) {
 	key, err := strconv.Atoi(s)
 	if err != nil || key < 0 || key >= rk.MatrixKeys {
 		return 0, fmt.Errorf("bad key %q, want 0..%d", s, rk.MatrixKeys-1)
+	}
+	return key, nil
+}
+
+func parseUserPicKey(s string) (int, error) {
+	key, err := strconv.Atoi(s)
+	if err != nil || key < 0 || key >= rk.UserPicKeys {
+		return 0, fmt.Errorf("bad key %q, want 0..%d", s, rk.UserPicKeys-1)
 	}
 	return key, nil
 }
@@ -516,6 +532,113 @@ func main() {
 			}
 			fmt.Printf("ok: key %d dks modes %02X %02X %02X %02X\n",
 				key, modes[0], modes[1], modes[2], modes[3])
+		}
+	case "rgb":
+		if len(os.Args) < 4 {
+			fmt.Fprintln(os.Stderr, "usage: monsgeek-rgb rgb <slot 0-4> <get [key] | set <RRGGBB> [key ...] | set <key>=<RRGGBB> ... | apply>")
+			os.Exit(2)
+		}
+		slot, err := strconv.Atoi(os.Args[2])
+		if err != nil || slot < 0 || slot >= rk.UserPicSlots {
+			fatal(fmt.Errorf("bad slot %q, want 0..%d", os.Args[2], rk.UserPicSlots-1))
+		}
+		switch os.Args[3] {
+		case "get":
+			data, err := kb.GetUserPic(slot)
+			if err != nil {
+				fatal(err)
+			}
+			if len(os.Args) >= 5 {
+				key, err := parseUserPicKey(os.Args[4])
+				if err != nil {
+					fatal(err)
+				}
+				fmt.Printf("key %d: %02X%02X%02X\n", key, data[key*3], data[key*3+1], data[key*3+2])
+				break
+			}
+			n := 0
+			for i := range rk.UserPicKeys {
+				r, g, b := data[i*3], data[i*3+1], data[i*3+2]
+				if r|g|b != 0 {
+					fmt.Printf("%3d  %02X%02X%02X\n", i, r, g, b)
+					n++
+				}
+			}
+			if n == 0 {
+				fmt.Println("slot is empty (all keys black)")
+			}
+		case "set":
+			if len(os.Args) < 5 {
+				fmt.Fprintln(os.Stderr, "usage: monsgeek-rgb rgb <slot> set <RRGGBB> [key ...]  |  <key>=<RRGGBB> ...")
+				os.Exit(2)
+			}
+			data, err := kb.GetUserPic(slot)
+			if err != nil {
+				fatal(err)
+			}
+			setColor := func(key int, r, g, b byte) {
+				data[key*3], data[key*3+1], data[key*3+2] = r, g, b
+			}
+			if strings.Contains(os.Args[4], "=") {
+				for _, arg := range os.Args[4:] {
+					kv := strings.SplitN(arg, "=", 2)
+					if len(kv) != 2 {
+						fatal(fmt.Errorf("bad argument %q, want <key>=<RRGGBB>", arg))
+					}
+					key, err := parseUserPicKey(kv[0])
+					if err != nil {
+						fatal(err)
+					}
+					r, g, b, err := rk.ParseColor(kv[1])
+					if err != nil {
+						fatal(err)
+					}
+					setColor(key, r, g, b)
+				}
+				if err := kb.SetUserPic(slot, data); err != nil {
+					fatal(err)
+				}
+				fmt.Printf("ok: slot %d updated\n", slot)
+				break
+			}
+			r, g, b, err := rk.ParseColor(os.Args[4])
+			if err != nil {
+				fatal(err)
+			}
+			keys := os.Args[5:]
+			if len(keys) == 0 {
+				for i := range rk.UserPicKeys {
+					setColor(i, r, g, b)
+				}
+			}
+			for _, ks := range keys {
+				key, err := parseUserPicKey(ks)
+				if err != nil {
+					fatal(err)
+				}
+				setColor(key, r, g, b)
+			}
+			if err := kb.SetUserPic(slot, data); err != nil {
+				fatal(err)
+			}
+			fmt.Printf("ok: slot %d, %d keys set to %02X%02X%02X\n", slot, max(len(keys), rk.UserPicKeys), r, g, b)
+		case "apply":
+			p, err := kb.GetLED()
+			if err != nil {
+				fatal(err)
+			}
+			p.Mode, err = rk.ParseMode("userpicture")
+			if err != nil {
+				fatal(err)
+			}
+			p.UserPicSlot = byte(slot)
+			if err := kb.SetLED(p); err != nil {
+				fatal(err)
+			}
+			fmt.Printf("ok: displaying slot %d (userpicture mode)\n", slot)
+		default:
+			fmt.Fprintln(os.Stderr, "usage: monsgeek-rgb rgb <slot> <get|set|apply>")
+			os.Exit(2)
 		}
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n", os.Args[1])

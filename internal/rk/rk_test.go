@@ -133,3 +133,38 @@ func TestDKSModesFor(t *testing.T) {
 		t.Fatalf("DKSModesFor on short blob: got % 02X", got)
 	}
 }
+
+func TestUserPicFrames(t *testing.T) {
+	// SET_USERPIC page: [cmd, slot, 0xFF, page, size, last, 0, checksum, rgb...].
+	f := buildFrame(cmdSetUserPic, []byte{2, 0xFF, 3, 56, 1, 0, 0, 0xAA, 0xBB}, false)
+	sum := cmdSetUserPic + 2 + 0xFF + 3 + 56 + 1
+	if f[7] != byte(255-sum) {
+		t.Fatalf("SET checksum: got %02X, want %02X", f[7], 255-sum)
+	}
+	if f[8] != 0xAA || f[9] != 0xBB {
+		t.Fatalf("payload must land after the checksum slot: got % 02X", f[8:10])
+	}
+
+	f = buildFrame(cmdGetUserPic, []byte{2, 0xFF, 5}, false)
+	if f[1] != 2 || f[2] != 0xFF || f[3] != 5 {
+		t.Fatalf("GET header: got % 02X", f[1:4])
+	}
+	sum = cmdGetUserPic + 2 + 0xFF + 5
+	if f[7] != byte(255-sum) {
+		t.Fatalf("GET checksum: got %02X", f[7])
+	}
+}
+
+func TestUserPicSlotCheck(t *testing.T) {
+	ry := &Keyboard{}
+	yc := &Keyboard{pid: 0x4035}
+	if err := ry.checkUserPic(4); err != nil {
+		t.Fatalf("slot 4 must be valid on RY5088: %v", err)
+	}
+	if err := ry.checkUserPic(5); err == nil {
+		t.Fatal("slot 5 must be rejected")
+	}
+	if err := yc.checkUserPic(0); err == nil {
+		t.Fatal("YiChip boards must reject userpic commands")
+	}
+}

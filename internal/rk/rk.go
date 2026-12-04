@@ -72,6 +72,7 @@ const (
 	userPicSize  = 378
 	userPicSlots = 5
 )
+
 const (
 	SpeedMax       = speedMax
 	BrightnessMax  = brightnessMax
@@ -154,6 +155,11 @@ var (
 type Keyboard struct {
 	f   *os.File
 	pid uint16
+	// NoVerify skips readback verification. Each verified write keeps the
+	// controller busy for 100-600ms, which stalls key reporting when the
+	// keyboard itself is the input device. Set it for interactive use,
+	// where the user sees the applied effect directly.
+	NoVerify bool
 }
 
 func ioctl(fd, req uintptr, buf []byte) error {
@@ -233,7 +239,7 @@ func (k *Keyboard) send(cmd byte, data []byte, bit8 bool) error {
 }
 
 func (k *Keyboard) query(cmd byte, data []byte, bit8 bool) ([]byte, error) {
-	for attempt := 0; attempt < 5; attempt++ {
+	for range 5 {
 		if err := k.send(cmd, data, bit8); err != nil {
 			return nil, err
 		}
@@ -295,6 +301,9 @@ func (k *Keyboard) SetLED(p *LEDParams) error {
 	if err := k.send(cmdSetLed, data, true); err != nil {
 		return err
 	}
+	if k.NoVerify {
+		return nil
+	}
 	time.Sleep(100 * time.Millisecond)
 	// The firmware's GET response can lag one read behind an applied change.
 	for range 10 {
@@ -349,7 +358,7 @@ func (k *Keyboard) SetUserPic(slot int, data []byte) error {
 	copy(image, data)
 	const pageSize = 56
 	pages := (userPicSize + pageSize - 1) / pageSize
-	for page := 0; page < pages; page++ {
+	for page := range pages {
 		chunk := image[page*pageSize : min((page+1)*pageSize, userPicSize)]
 		last := byte(0)
 		if page == pages-1 {
@@ -525,6 +534,9 @@ func (k *Keyboard) setMagAll(sub byte, image []byte) error {
 }
 
 func (k *Keyboard) readbackRetry(check func() (bool, error)) error {
+	if k.NoVerify {
+		return nil
+	}
 	for range 5 {
 		ok, err := check()
 		if err != nil {
@@ -664,8 +676,6 @@ func (k *Keyboard) writeKeyMode(key int, full byte) error {
 // SetKeyMode sets one key's base trigger mode (see KeyModes), preserving its
 // rapid-trigger flag. Leaving snap-tap mode keeps the bind entries: they only
 // take effect while the key is in snap-tap mode.
-// ponytail: assumes the firmware ignores bind entries outside snap-tap mode;
-// if it does not, clear the pair here like ClearSnap does.
 func (k *Keyboard) SetKeyMode(key int, code byte) error {
 	if err := checkKey(key); err != nil {
 		return err

@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"monsgeek-rgb/internal/rk"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 func fatal(v any) {
@@ -54,7 +56,8 @@ func usage() {
                          fill the whole slot (or listed keys) with one color
   rgb <slot> set <key>=<RRGGBB> ...
                          set individual key colors
-  rgb <slot> apply       display a slot (LED mode "userpicture")`)
+  rgb <slot> apply       display a slot (LED mode "userpicture")
+  tui                   interactive RGB settings UI`)
 	os.Exit(2)
 }
 
@@ -639,6 +642,15 @@ func main() {
 		default:
 			fmt.Fprintln(os.Stderr, "usage: monsgeek-rgb rgb <slot> <get|set|apply>")
 			os.Exit(2)
+		}
+	case "tui":
+		kb.NoVerify = true
+		m, err := newTUI(kb)
+		if err != nil {
+			fatal(err)
+		}
+		if _, err := tea.NewProgram(m).Run(); err != nil {
+			fatal(err)
 		}
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n", os.Args[1])
